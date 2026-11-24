@@ -976,7 +976,7 @@ mod tests {
         HEADER_CLAUDE_CODE_AGENT_ID, HEADER_CLAUDE_CODE_PARENT_AGENT_ID,
         HEADER_CLAUDE_CODE_SESSION_ID, HEADER_CODEX_PARENT_THREAD_ID, HEADER_CODEX_THREAD_ID,
         HEADER_DYNAMO_PARENT_SESSION_ID, HEADER_DYNAMO_SESSION_FINAL, HEADER_DYNAMO_SESSION_ID,
-        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID,
+        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID, HEADER_SESSION_AFFINITY,
     };
 
     #[derive(Default)]
@@ -1778,6 +1778,43 @@ mod tests {
             session_affinity_from_headers(&headers).unwrap().as_str(),
             "affinity-session"
         );
+    }
+
+    #[test]
+    fn session_affinity_falls_back_to_generic_affinity_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Session-Affinity".parse::<axum::http::HeaderName>().unwrap(),
+            "conversation-42".parse().unwrap(),
+        );
+        // The generic header is an affinity key only: it does not create an agent context.
+        assert!(agent_context_from_headers(&headers).is_none());
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "conversation-42"
+        );
+
+        // Agent mappings take precedence over the generic header.
+        headers.insert(
+            HEADER_OPENCODE_SESSION_ID,
+            "opencode-session".parse().unwrap(),
+        );
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "opencode-session"
+        );
+
+        // The explicit Dynamo session header takes precedence over both.
+        headers.insert(HEADER_DYNAMO_SESSION_ID, "canonical".parse().unwrap());
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "canonical"
+        );
+
+        // A blank generic header yields no affinity.
+        let mut blank = HeaderMap::new();
+        blank.insert(HEADER_SESSION_AFFINITY, "   ".parse().unwrap());
+        assert!(session_affinity_from_headers(&blank).is_none());
     }
 
     #[test]

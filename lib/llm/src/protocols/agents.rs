@@ -18,6 +18,10 @@ pub(crate) const HEADER_OPENCODE_PARENT_SESSION_ID: &str = "x-parent-session-id"
 pub const HEADER_DYNAMO_SESSION_ID: &str = "x-dynamo-session-id";
 pub(crate) const HEADER_DYNAMO_PARENT_SESSION_ID: &str = "x-dynamo-parent-session-id";
 pub(crate) const HEADER_DYNAMO_SESSION_FINAL: &str = "x-dynamo-session-final";
+/// Generic session-affinity header that some clients (e.g. benchmark harnesses and gateways)
+/// send on every turn of a multi-turn session. It is only used as a session-affinity key, after
+/// the explicit Dynamo session header and the agent mappings; it does not create an agent context.
+pub(crate) const HEADER_SESSION_AFFINITY: &str = "x-session-affinity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AgentHeaderMapping {
@@ -171,7 +175,7 @@ pub(crate) fn session_affinity_header_value(headers: &HeaderMap) -> Option<Strin
             .unwrap_or(root_session_id);
         return Some(session_id.to_owned());
     }
-    None
+    borrowed_header_value(headers, HEADER_SESSION_AFFINITY).map(str::to_owned)
 }
 
 fn header_bool(headers: &HeaderMap, header_name: &str) -> Option<bool> {

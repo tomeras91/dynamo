@@ -16,7 +16,7 @@ Use it when your agents run many turns on a growing context and you have more th
 ## Before You Start
 
 - The frontend runs with `--router-mode kv`.
-- Requests carry a session ID. Packaged harnesses send one automatically, and custom clients send `x-dynamo-session-id`. See [Identify agent sessions](session-ids.mdx).
+- Requests carry a session ID. Packaged harnesses send one automatically, and custom clients send `x-dynamo-session-id`. See [Identify agent sessions](session-ids.mdx). As a fallback, affinity also keys on the generic `x-session-affinity` header that some benchmark clients and gateways send; it is used for affinity only and does not set the session identity.
 
 A session ID alone does not change placement. Affinity is off until you set a TTL.
 
