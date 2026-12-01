@@ -177,6 +177,32 @@ fn tokenizer_cache_budget(
     }
 }
 
+/// Eviction policy of the shared tokenizer cache: `DYN_TOKENIZER_CACHE_POLICY=lru` (default)
+/// or `tinylfu` (moka's default admission policy, the registry crate's behavior).
+fn tokenizer_cache_policy(value: Option<&str>) -> crate::tokenizers::TokenizerCachePolicy {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("lru") => crate::tokenizers::TokenizerCachePolicy::Lru,
+        Some("tinylfu") | Some("tiny_lfu") => crate::tokenizers::TokenizerCachePolicy::TinyLfu,
+        Some(other) => {
+            tracing::warn!(
+                env_var = "DYN_TOKENIZER_CACHE_POLICY",
+                value = other,
+                "unknown tokenizer cache policy; using lru"
+            );
+            crate::tokenizers::TokenizerCachePolicy::Lru
+        }
+    }
+}
+
+/// `DYN_TOKENIZER_CACHE_VERIFY_EVERY=N`: re-encode every Nth cached encode without the cache
+/// and compare (mismatch: error log, uncached ids returned). 0 or unset = off.
+fn tokenizer_cache_verify_every() -> u64 {
+    std::env::var("DYN_TOKENIZER_CACHE_VERIFY_EVERY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn shared_tokenizer_cache() -> &'static crate::tokenizers::SharedTokenizerCache {
     TOKENIZER_CACHE.get_or_init(|| {
         // Lossy conversion lets non-UTF-8 values reach the parse warning.
@@ -187,13 +213,17 @@ fn shared_tokenizer_cache() -> &'static crate::tokenizers::SharedTokenizerCache 
             memory_limit = tokenizer_cache_memory_limit();
             memory_limit
         });
+        let policy = tokenizer_cache_policy(
+            std::env::var("DYN_TOKENIZER_CACHE_POLICY").ok().as_deref(),
+        );
         tracing::info!(
             cache_bytes,
             source,
             memory_limit = ?memory_limit,
+            ?policy,
             "initializing process-wide tokenizer cache"
         );
-        crate::tokenizers::SharedTokenizerCache::new(cache_bytes)
+        crate::tokenizers::SharedTokenizerCache::with_policy(cache_bytes, policy)
     })
 }
 
@@ -237,6 +267,7 @@ fn instrumented_tokenizer_cache(
     Ok(Arc::new(
         cached
             .with_extend(cache_extend)
+            .with_verify_every(tokenizer_cache_verify_every())
             .with_observer(
                 Arc::new(|| {
                     dynamo_runtime::metrics::frontend_perf::TOKENIZER_CACHE_HITS_TOTAL.inc();

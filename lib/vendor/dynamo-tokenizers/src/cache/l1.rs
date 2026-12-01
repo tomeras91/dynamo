@@ -11,17 +11,32 @@
 
 //! L1 Cache: Special-token boundary prefix cache
 //!
-//! Caches tokenization results at ALL special token boundaries.
+//! Caches tokenization results at special token boundaries.
 //! Special tokens (like `<|im_start|>`, `<|im_end|>`) are atomic in BPE tokenizers
 //! (`special: true, normalized: false`), making them the ONLY safe split points that
 //! guarantee correctness: `tokenize(prefix) + tokenize(suffix) == tokenize(prefix + suffix)`.
 //!
 //! No fallback to whitespace/punctuation — better to not cache than risk corruption.
 //!
-//! Storage and eviction are delegated to a weighted [`moka`] `sync::Cache` (W-TinyLFU):
-//! entries are keyed by the blake3 digest of a namespace and `input[0..boundary]`,
-//! weighed by their resident token-vector bytes, so the byte budget is enforced — and recency/frequency
-//! tracked — by moka rather than by hand.
+//! # Storage: a prefix tree of token deltas
+//!
+//! Every cached boundary is a [`PrefixNode`]: the tokens of the text between its parent
+//! boundary and itself (the *delta*), plus a shared pointer to the parent node. A boundary's
+//! cumulative tokens are the concatenation of the deltas on its path to the root. So caching
+//! every boundary of a prompt costs O(prompt) token bytes, not O(boundaries x prompt), and a
+//! request can afford to cache **every** boundary it tokenizes: on a full miss all of them, on
+//! a partial hit all of those deeper than the match. The next request of a growing
+//! conversation then hits at the deepest boundary it shares with this one, even when the
+//! client rewrote the last message (agentic replays, edited turns, templates that re-render
+//! the final message): only the text after that shared boundary is tokenized again.
+//!
+//! Storage and eviction are delegated to a weighted [`moka`] `sync::Cache`: entries are keyed
+//! by the blake3 digest of a namespace and `input[0..boundary]` and weighed by their delta's
+//! token bytes. A node keeps its ancestors alive through the parent pointers even after moka
+//! evicts them, so resident memory can exceed the budget by the ancestry of live entries; a hit
+//! re-touches the whole ancestor chain so that, under LRU, a live conversation's path stays
+//! resident and counted. The eviction policy is LRU or moka's TinyLFU
+//! ([`SharedTokenizerCache::with_policy`]).
 
 use std::{
     hash::BuildHasherDefault,
@@ -33,7 +48,7 @@ use std::{
 };
 
 use aho_corasick::AhoCorasick;
-use moka::sync::Cache;
+use moka::{policy::EvictionPolicy, sync::Cache};
 use rustc_hash::FxHasher;
 
 use crate::{TokenIdType, traits::Encoder};
@@ -44,23 +59,112 @@ type Blake3Hash = [u8; 32];
 /// First byte hashed for a segment key (see [`L1Cache::segment_key`]).
 const SEGMENT_KEY_TAG: u8 = 0xFF;
 
+/// Most boundaries one encode inserts. A prompt with more new boundaries than this caches
+/// only its deepest ones (the first kept node's delta then spans the skipped segments, which
+/// is exact by the same split invariant); this bounds per-request inserts for prompts that
+/// contain huge numbers of special tokens.
+const MAX_NEW_NODES_PER_ENCODE: usize = 4096;
+
 /// Keys are blake3 digests (already uniformly distributed), so a fast non-DoS-resistant
 /// hasher suffices — no need for the default SipHash.
 type PrefixHasher = BuildHasherDefault<FxHasher>;
 
-/// Weighted W-TinyLFU cache mapping a prefix's blake3 digest to its cumulative tokens.
+/// Weighted cache mapping a prefix's blake3 digest to its node in the prefix tree.
 type PrefixCache = Cache<Blake3Hash, CachedPrefix, PrefixHasher>;
+
+/// One cached boundary: the tokens since the parent boundary, and the parent.
+pub(super) struct PrefixNode {
+    parent: Option<Arc<PrefixNode>>,
+    /// This node's own cache key (re-touched when a descendant hits).
+    key: Blake3Hash,
+    delta: Box<[TokenIdType]>,
+    /// Cumulative token count from the root through this node.
+    len: usize,
+}
+
+impl PrefixNode {
+    fn new(parent: Option<Arc<PrefixNode>>, key: Blake3Hash, delta: &[TokenIdType]) -> Self {
+        let len = parent.as_ref().map_or(0, |p| p.len) + delta.len();
+        Self {
+            parent,
+            key,
+            delta: delta.into(),
+            len,
+        }
+    }
+
+    /// Cumulative tokens from the root through this node.
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Append this node's cumulative tokens to `out`.
+    pub(super) fn extend_into(&self, out: &mut Vec<TokenIdType>) {
+        let mut chain: Vec<&PrefixNode> = Vec::new();
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            chain.push(node);
+            cur = node.parent.as_deref();
+        }
+        out.reserve(self.len);
+        for node in chain.iter().rev() {
+            out.extend_from_slice(&node.delta);
+        }
+    }
+
+    /// This node's cumulative tokens as a new vector with room for `extra` more.
+    pub(super) fn to_vec_with_capacity(&self, extra: usize) -> Vec<TokenIdType> {
+        let mut out = Vec::with_capacity(self.len + extra);
+        self.extend_into(&mut out);
+        out
+    }
+
+    pub(super) fn tokens(&self) -> Arc<[TokenIdType]> {
+        self.to_vec_with_capacity(0).into()
+    }
+}
+
+impl Drop for PrefixNode {
+    /// Unlink the parent chain iteratively: a long chain dropped recursively could overflow
+    /// the stack.
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(node) = parent {
+            match Arc::try_unwrap(node) {
+                Ok(mut node) => parent = node.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CachedPrefix {
     namespace: Blake3Hash,
-    tokens: Arc<[TokenIdType]>,
+    node: Arc<PrefixNode>,
 }
 
 impl CachedPrefix {
     fn weight(&self) -> u32 {
-        size_of_val(self.tokens.as_ref()).min(u32::MAX as usize) as u32
+        size_of_val(self.node.delta.as_ref()).clamp(1, u32::MAX as usize) as u32
     }
+
+    #[cfg(test)]
+    fn tokens(&self) -> Arc<[TokenIdType]> {
+        self.node.tokens()
+    }
+}
+
+/// Eviction policy of a [`SharedTokenizerCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TokenizerCachePolicy {
+    /// moka's default: TinyLFU admission with LRU eviction. A full cache admits a new entry
+    /// only if its estimated access frequency beats the victims'.
+    #[default]
+    TinyLfu,
+    /// Plain LRU: always admit, evict the least recently used. Suits conversation prefixes,
+    /// which are new keys on every turn and are re-used by the conversation's next turn.
+    Lru,
 }
 
 /// Shared storage and eviction budget for any number of cached tokenizers.
@@ -81,10 +185,20 @@ pub struct SharedTokenizerCacheStats {
 }
 
 impl SharedTokenizerCache {
+    /// A cache with moka's default TinyLFU policy.
     pub fn new(max_memory_bytes: usize) -> Self {
+        Self::with_policy(max_memory_bytes, TokenizerCachePolicy::TinyLfu)
+    }
+
+    pub fn with_policy(max_memory_bytes: usize, policy: TokenizerCachePolicy) -> Self {
+        let eviction = match policy {
+            TokenizerCachePolicy::TinyLfu => EvictionPolicy::tiny_lfu(),
+            TokenizerCachePolicy::Lru => EvictionPolicy::lru(),
+        };
         Self {
             cache: Cache::builder()
                 .max_capacity(max_memory_bytes as u64)
+                .eviction_policy(eviction)
                 .weigher(|_key: &Blake3Hash, entry: &CachedPrefix| entry.weight())
                 .build_with_hasher(PrefixHasher::default()),
         }
@@ -125,12 +239,21 @@ fn namespace_hasher(namespace: &[u8]) -> blake3::Hasher {
     hasher
 }
 
-/// Request-local lookup result. The deepest digest can differ from the matched key.
+/// Request-local lookup result: the matched node and the input's boundaries deeper than it.
 pub(super) struct PrefixMatch {
-    pub(super) tokens: Arc<[TokenIdType]>,
+    node: Arc<PrefixNode>,
     pub(super) prefix_len: usize,
     deepest_boundary: usize,
-    deepest_hash: Option<Blake3Hash>,
+    /// Boundaries deeper than `prefix_len`, ascending, with their digests; `None` when the
+    /// match came from the public compatibility API without retained hashes.
+    deeper: Option<Vec<(usize, Blake3Hash)>>,
+}
+
+impl PrefixMatch {
+    /// Cumulative tokens of the matched prefix.
+    pub(super) fn cached_len(&self) -> usize {
+        self.node.len()
+    }
 }
 
 /// A miss retains lookup's boundary hashes for population without another input scan.
@@ -232,7 +355,7 @@ fn find_special_token_boundaries(text: &str, special_tokens: &[&str]) -> Vec<usi
 /// straight into Prometheus counters without a periodic sampling step.
 pub type CacheEventFn = Arc<dyn Fn() + Send + Sync>;
 
-/// L1 cache: prefix matching at special-token boundaries, backed by a weighted W-TinyLFU
+/// L1 cache: prefix matching at special-token boundaries, backed by a weighted
 /// [`moka`] cache that owns storage, recency/frequency tracking, and eviction. Hit/miss
 /// counts (our notion of a *prefix* hit) are tracked separately for metrics.
 pub struct L1Cache {
@@ -296,14 +419,19 @@ impl L1Cache {
         *hasher.finalize().as_bytes()
     }
 
-    pub(super) fn insert(&self, hash: Blake3Hash, tokens: Arc<[TokenIdType]>) {
+    fn insert_node(&self, hash: Blake3Hash, node: Arc<PrefixNode>) {
         self.cache.cache.insert(
             hash,
             CachedPrefix {
                 namespace: self.namespace_hash,
-                tokens,
+                node,
             },
         );
+    }
+
+    /// Insert a root entry holding `tokens` (used by the per-segment cache).
+    pub(super) fn insert(&self, hash: Blake3Hash, tokens: Arc<[TokenIdType]>) {
+        self.insert_node(hash, Arc::new(PrefixNode::new(None, hash, &tokens)));
     }
 
     /// Key of one renderer segment's tokens.
@@ -317,8 +445,9 @@ impl L1Cache {
         *hasher.finalize().as_bytes()
     }
 
+    /// Cumulative tokens of an entry.
     pub(super) fn get(&self, key: &Blake3Hash) -> Option<Arc<[TokenIdType]>> {
-        self.cache.cache.get(key).map(|entry| entry.tokens)
+        self.cache.cache.get(key).map(|entry| entry.node.tokens())
     }
 
     /// Count one lookup in the hit / miss counters and notify the observers.
@@ -352,17 +481,28 @@ impl L1Cache {
         }
     }
 
+    /// Refresh the recency of every ancestor of a hit node still in the cache, so that a
+    /// conversation in use keeps its whole path resident (and counted against the budget).
+    fn touch_ancestors(&self, node: &PrefixNode) {
+        let mut cur = node.parent.as_deref();
+        while let Some(ancestor) = cur {
+            let _ = self.cache.cache.get(&ancestor.key);
+            cur = ancestor.parent.as_deref();
+        }
+    }
+
     /// Try to find the longest prefix match at a special-token boundary.
     ///
     /// Returns `(cached_tokens, byte_offset, deepest_boundary)` if found. The caller
     /// extends the cached tokens with a fresh encode of `input[byte_offset..]`;
-    /// `deepest_boundary` is the deepest special-token boundary in `input` (end-exclusive),
-    /// handed back so [`extend_after_match`] need not rescan the input for it.
+    /// `deepest_boundary` is the deepest special-token boundary in `input` (end-exclusive).
     pub fn longest_prefix_match(&self, input: &str) -> Option<(Arc<[TokenIdType]>, usize, usize)> {
         match self.lookup_prefix(input) {
-            PrefixLookup::Hit(matched) => {
-                Some((matched.tokens, matched.prefix_len, matched.deepest_boundary))
-            }
+            PrefixLookup::Hit(matched) => Some((
+                matched.node.tokens(),
+                matched.prefix_len,
+                matched.deepest_boundary,
+            )),
             PrefixLookup::Miss(_) => None,
         }
     }
@@ -377,19 +517,20 @@ impl L1Cache {
             return PrefixLookup::Miss(Vec::new());
         }
 
-        let prefix_hashes: Vec<_> = hash_prefixes(self.hasher(), input, &boundaries).collect();
+        let mut prefix_hashes: Vec<_> = hash_prefixes(self.hasher(), input, &boundaries).collect();
 
-        for &(boundary_pos, hash_bytes) in prefix_hashes.iter().rev() {
+        for index in (0..prefix_hashes.len()).rev() {
+            let (boundary_pos, hash_bytes) = prefix_hashes[index];
             if let Some(entry) = self.cache.cache.get(&hash_bytes) {
                 self.record_lookup(true);
-                // Share cached tokens to avoid copying the prefix during lookup.
-                let &(deepest_boundary, deepest_hash) =
-                    prefix_hashes.last().expect("prefix hashes is non-empty");
+                self.touch_ancestors(&entry.node);
+                let deepest_boundary = prefix_hashes.last().expect("non-empty").0;
+                let deeper = prefix_hashes.split_off(index + 1);
                 return PrefixLookup::Hit(PrefixMatch {
-                    tokens: entry.tokens,
+                    node: entry.node,
                     prefix_len: boundary_pos,
                     deepest_boundary,
-                    deepest_hash: Some(deepest_hash),
+                    deeper: Some(deeper),
                 });
             }
         }
@@ -399,12 +540,6 @@ impl L1Cache {
     }
 
     /// Insert prefix entries at every special-token boundary (e.g. to pre-seed the cache).
-    ///
-    /// Uses incremental hashing and incremental tokenization (per-segment encode of the
-    /// delta text between adjacent boundaries) so populating N entries costs one full
-    /// re-tokenize total, split across the segments. The miss path uses
-    /// [`Self::populate_and_encode`] instead, which reuses this same work to *also* return
-    /// the full token vector (avoiding a redundant second tokenization).
     pub fn insert_at_boundaries<E: Encoder + ?Sized>(
         &self,
         input: &str,
@@ -414,18 +549,14 @@ impl L1Cache {
         if boundaries.is_empty() {
             return Ok(());
         }
-        self.populate_boundaries(
-            input,
-            hash_prefixes(self.hasher(), input, &boundaries),
-            tokenizer,
-        )?;
+        let hashes: Vec<_> = hash_prefixes(self.hasher(), input, &boundaries).collect();
+        let mut tokens = Vec::new();
+        self.populate_nodes(input, None, 0, &hashes, tokenizer, &mut tokens)?;
         Ok(())
     }
 
-    /// Miss-path encode: tokenize `input` exactly once, caching the cumulative prefix at
-    /// every special-token boundary as we go, and return the full token-id vector. This
-    /// replaces a separate full `encode` + [`Self::insert_at_boundaries`], which together
-    /// tokenized the input ~twice (once for the result, once split across segments).
+    /// Miss-path encode: tokenize `input` exactly once, caching a node at every
+    /// special-token boundary as we go, and return the full token-id vector.
     ///
     /// The concatenation of the per-segment encodes equals an uncached `encode(input)`
     /// because special tokens are atomic in BPE — the same invariant the hit path relies
@@ -444,76 +575,70 @@ impl L1Cache {
     }
 
     /// Populate a miss using sorted boundary hashes, then encode the tail.
-    /// All offsets and digests must describe this same input; public callers compute
-    /// them lazily, while CachedTokenizer supplies hashes retained from lookup.
+    /// All offsets and digests must describe this same input.
     pub(super) fn populate_and_encode_with_hashes<E: Encoder + ?Sized>(
         &self,
         input: &str,
         prefix_hashes: impl Iterator<Item = (usize, Blake3Hash)>,
         tokenizer: &E,
     ) -> anyhow::Result<Vec<TokenIdType>> {
-        let (mut running, tail_start) =
-            self.populate_boundaries(input, prefix_hashes, tokenizer)?;
-        if tail_start == 0 {
+        let hashes: Vec<_> = prefix_hashes.collect();
+        let mut tokens = Vec::new();
+        let last = self.populate_nodes(input, None, 0, &hashes, tokenizer, &mut tokens)?;
+        if last == 0 {
             return Ok(tokenizer.encode(input)?.token_ids().to_vec());
         }
-
-        let tail = tokenizer.encode(&input[tail_start..])?;
-        running.extend_from_slice(tail.token_ids());
-        Ok(running)
+        tokens.extend_from_slice(tokenizer.encode(&input[last..])?.token_ids());
+        Ok(tokens)
     }
 
-    /// Tokenize each segment and cache its cumulative prefix with the supplied digest.
-    /// Return the running tokens and last boundary. Earlier entries survive later encode failures.
-    fn populate_boundaries<E: Encoder + ?Sized>(
+    /// Tokenize `input[start..]` up to its last boundary in `boundaries` (ascending, all
+    /// deeper than `start`, digests of `input[..boundary]`), appending the tokens to `out`
+    /// (which holds the tokens of `input[..start]`, i.e. `parent`'s cumulative tokens) and
+    /// caching one node per boundary as a child chain of `parent`. Returns the last boundary
+    /// tokenized (`start` if none). Nodes cached before an encode failure stay cached: each
+    /// holds the exact tokens of its own prefix.
+    fn populate_nodes<E: Encoder + ?Sized>(
         &self,
         input: &str,
-        prefix_hashes: impl Iterator<Item = (usize, Blake3Hash)>,
+        mut parent: Option<Arc<PrefixNode>>,
+        start: usize,
+        boundaries: &[(usize, Blake3Hash)],
         tokenizer: &E,
-    ) -> anyhow::Result<(Vec<TokenIdType>, usize)> {
-        #[cfg(debug_assertions)]
-        let mut validation_hasher = self.hasher();
-        let mut running_tokens: Vec<TokenIdType> = Vec::new();
-        let mut last_pos = 0;
-
-        for (boundary_pos, hash_bytes) in prefix_hashes {
-            #[cfg(debug_assertions)]
-            {
-                validation_hasher.update(&input.as_bytes()[last_pos..boundary_pos]);
-                debug_assert_eq!(hash_bytes, *validation_hasher.finalize().as_bytes());
-            }
-
-            // Incremental tokenization. Dynamo's Encoder has no `add_special_tokens`
-            // parameter — equivalent to upstream always passing `false` past the first
-            // segment (which is also what Dynamo's HF impl always does for the first).
-            let seg = tokenizer.encode(&input[last_pos..boundary_pos])?;
-            running_tokens.extend_from_slice(seg.token_ids());
-
-            let prefix_tokens: Arc<[TokenIdType]> = running_tokens.as_slice().into();
-            self.insert(hash_bytes, prefix_tokens);
-
-            last_pos = boundary_pos;
+        out: &mut Vec<TokenIdType>,
+    ) -> anyhow::Result<usize> {
+        debug_assert_eq!(parent.as_ref().map_or(0, |p| p.len()), out.len());
+        let skip = boundaries.len().saturating_sub(MAX_NEW_NODES_PER_ENCODE);
+        let mut last = start;
+        for &(boundary_pos, hash_bytes) in &boundaries[skip..] {
+            debug_assert!(boundary_pos > last);
+            debug_assert_eq!(
+                hash_bytes,
+                self.hash_prefix(&input.as_bytes()[..boundary_pos])
+            );
+            // Incremental tokenization of the text since the previous cached boundary.
+            let seg = tokenizer.encode(&input[last..boundary_pos])?;
+            out.extend_from_slice(seg.token_ids());
+            let node = Arc::new(PrefixNode::new(parent.take(), hash_bytes, seg.token_ids()));
+            debug_assert_eq!(node.len(), out.len());
+            self.insert_node(hash_bytes, node.clone());
+            parent = Some(node);
+            last = boundary_pos;
         }
-
-        Ok((running_tokens, last_pos))
+        Ok(last)
     }
 
     /// Extend the cache on a *partial* hit so the next turn of a growing conversation
-    /// hits deeper. Given the `(prefix_tokens, prefix_len, deepest_boundary)` returned by
-    /// [`longest_prefix_match`], tokenize the remaining suffix and cache the cumulative
-    /// prefix at the suffix's **deepest** special-token boundary, then return the full
-    /// merged token vector.
+    /// hits deeper: tokenize the remaining suffix segment by segment, cache a node at
+    /// **every** special-token boundary deeper than the match, and return the full merged
+    /// token vector.
     ///
-    /// Deepest-only is intentional: in an append-only conversation the next turn always
-    /// reaches the deepest boundary, so caching it bounds per-turn work to the newest
-    /// exchange; shallow/branching coverage already comes from the miss path's
-    /// [`insert_at_boundaries`]. Splitting at special-token boundaries is correctness-safe
-    /// because special tokens are atomic in BPE
-    /// (`tokenize(a) + tokenize(b) == tokenize(a + b)`).
+    /// Caching every boundary (not just the deepest) matters when the next request is not a
+    /// pure append: if it rewrites the last message, it still shares the boundary in front
+    /// of that message, which is now cached. Nodes store deltas, so this costs the suffix's
+    /// own tokens, not one cumulative vector per boundary.
     ///
-    /// Note: unlike the read-only fast path, this **writes** to the cache on a hit
-    /// (one insert + possible eviction). It relies on the same best-effort memory
-    /// accounting as [`insert_at_boundaries`].
+    /// Note: unlike the read-only fast path, this **writes** to the cache on a hit.
     pub fn extend_after_match<E: Encoder + ?Sized>(
         &self,
         input: &str,
@@ -522,21 +647,25 @@ impl L1Cache {
         deepest_boundary: usize,
         tokenizer: &E,
     ) -> anyhow::Result<Vec<TokenIdType>> {
+        let key = self.hash_prefix(&input.as_bytes()[..prefix_len]);
+        let node = match self.cache.cache.get(&key) {
+            Some(entry) if entry.node.len() == prefix_tokens.len() => entry.node,
+            _ => Arc::new(PrefixNode::new(None, key, &prefix_tokens)),
+        };
         self.extend_after_match_with_hash(
             input,
             PrefixMatch {
-                tokens: prefix_tokens,
+                node,
                 prefix_len,
                 deepest_boundary,
-                deepest_hash: None,
+                deeper: None,
             },
             tokenizer,
         )
     }
 
-    /// Extend a partial hit, reusing lookup's deepest digest for the new entry.
-    /// `matched` must describe this same input. The public compatibility wrapper alone
-    /// omits the digest and computes it here when an insertion is needed.
+    /// Extend a partial hit, reusing lookup's boundary digests for the new nodes.
+    /// `matched` must describe this same input.
     pub(super) fn extend_after_match_with_hash<E: Encoder + ?Sized>(
         &self,
         input: &str,
@@ -544,42 +673,51 @@ impl L1Cache {
         tokenizer: &E,
     ) -> anyhow::Result<Vec<TokenIdType>> {
         let PrefixMatch {
-            tokens: prefix_tokens,
+            node,
             prefix_len,
-            deepest_boundary,
-            deepest_hash,
+            deepest_boundary: _,
+            deeper,
         } = matched;
-        // Boundaries exclude input.len(), so the trailing segment is nonempty.
-        let deepest = (deepest_boundary > prefix_len).then_some(deepest_boundary);
-
-        let Some(deepest) = deepest else {
-            let suffix_enc = tokenizer.encode(&input[prefix_len..])?;
-            // Reserve once to avoid copying the cached prefix during vector growth.
-            let mut merged = Vec::with_capacity(prefix_tokens.len() + suffix_enc.token_ids().len());
-            merged.extend_from_slice(&prefix_tokens);
-            merged.extend_from_slice(suffix_enc.token_ids());
-            return Ok(merged);
+        let deeper = match deeper {
+            Some(deeper) => deeper,
+            None => {
+                let boundaries: Vec<usize> = self
+                    .boundaries(input)
+                    .into_iter()
+                    .filter(|&b| b > prefix_len)
+                    .collect();
+                let mut hasher = self.hasher();
+                hasher.update(&input.as_bytes()[..prefix_len]);
+                let mut last = prefix_len;
+                boundaries
+                    .into_iter()
+                    .map(|b| {
+                        hasher.update(&input.as_bytes()[last..b]);
+                        last = b;
+                        (b, *hasher.finalize().as_bytes())
+                    })
+                    .collect()
+            }
         };
+        // Reserve for the cached prefix plus a generous estimate of the suffix.
+        let mut tokens = node.to_vec_with_capacity((input.len() - prefix_len) / 2 + 16);
+        let last = self.populate_nodes(input, Some(node), prefix_len, &deeper, tokenizer, &mut tokens)?;
+        // Boundaries exclude input.len(), so the trailing segment is nonempty.
+        tokens.extend_from_slice(tokenizer.encode(&input[last..])?.token_ids());
+        Ok(tokens)
+    }
 
-        // Encode both segments first to reserve capacity without recopying the prefix.
-        let seg_a = tokenizer.encode(&input[prefix_len..deepest])?;
-        let seg_b = tokenizer.encode(&input[deepest..])?;
-        let mut cumulative = Vec::with_capacity(
-            prefix_tokens.len() + seg_a.token_ids().len() + seg_b.token_ids().len(),
-        );
-        cumulative.extend_from_slice(&prefix_tokens);
-        cumulative.extend_from_slice(seg_a.token_ids());
-
-        let hash_bytes =
-            deepest_hash.unwrap_or_else(|| self.hash_prefix(&input.as_bytes()[..deepest]));
-        debug_assert_eq!(hash_bytes, self.hash_prefix(&input.as_bytes()[..deepest]));
-
-        // Copy only the populated prefix, excluding capacity reserved for the tail.
-        let tokens: Arc<[TokenIdType]> = cumulative.as_slice().into();
-        self.insert(hash_bytes, tokens);
-
-        cumulative.extend_from_slice(seg_b.token_ids());
-        Ok(cumulative)
+    /// Partial hit without extension: the cached prefix plus one encode of the suffix.
+    pub(super) fn encode_after_match<E: Encoder + ?Sized>(
+        &self,
+        input: &str,
+        matched: PrefixMatch,
+        tokenizer: &E,
+    ) -> anyhow::Result<Vec<TokenIdType>> {
+        let suffix = tokenizer.encode(&input[matched.prefix_len..])?;
+        let mut tokens = matched.node.to_vec_with_capacity(suffix.token_ids().len());
+        tokens.extend_from_slice(suffix.token_ids());
+        Ok(tokens)
     }
 
     fn storage_stats(&self) -> SharedTokenizerCacheStats {
@@ -636,6 +774,7 @@ pub struct L1CacheStats {
     pub memory_bytes: usize,
     pub hit_rate: f64,
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -993,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn extend_after_match_persists_correct_deepest_entry() {
+    fn extend_after_match_persists_every_deeper_boundary() {
         let tok = load_tokenizer();
         for unicode in [false, true] {
             let turns: Vec<_> = growing_chat_turns(3)
@@ -1016,50 +1155,108 @@ mod tests {
             let prefix_len = matched.prefix_len;
             let deepest_boundary = matched.deepest_boundary;
             assert!(deepest_boundary > prefix_len);
+            let deeper: Vec<usize> = find_special_token_boundaries(&turns[1], SPECIALS)
+                .into_iter()
+                .filter(|&b| b > prefix_len)
+                .collect();
+            assert_eq!(*deeper.last().unwrap(), deepest_boundary);
             assert_eq!(
-                matched.deepest_hash,
-                Some(cache.hash_prefix(&turns[1].as_bytes()[..deepest_boundary]))
-            );
-            assert_ne!(
-                matched.deepest_hash,
-                Some(cache.hash_prefix(&turns[1].as_bytes()[..prefix_len]))
+                matched.deeper.as_ref().unwrap().iter().map(|&(b, _)| b).collect::<Vec<_>>(),
+                deeper
             );
             let entries_before = cache.stats().entries;
 
-            let _merged = cache
+            let merged = cache
                 .extend_after_match_with_hash(&turns[1], matched, tok.as_ref())
                 .unwrap();
+            assert_eq!(merged, tok.encode(&turns[1]).unwrap().token_ids());
 
             assert_eq!(
                 cache.stats().entries,
-                entries_before + 1,
-                "extend must persist exactly one (deepest) entry"
+                entries_before + deeper.len(),
+                "extend must persist one node per deeper boundary"
             );
+            for &b in &deeper {
+                let hash = cache.hash_prefix(&turns[1].as_bytes()[..b]);
+                let saved = cache.cache.cache.get(&hash).expect("deeper boundary cached");
+                assert_eq!(
+                    &*saved.tokens(),
+                    tok.encode(&turns[1][..b]).unwrap().token_ids(),
+                    "persisted node tokens must equal the uncached encode of its prefix"
+                );
+            }
 
-            let deepest = find_special_token_boundaries(&turns[1], SPECIALS)
-                .into_iter()
-                .rev()
-                .find(|&b| b > prefix_len)
-                .expect("a deeper boundary must exist in the appended turn");
-            assert_eq!(
-                deepest_boundary, deepest,
-                "longest_prefix_match must return the deepest boundary used by extend"
-            );
-
-            let (saved_tokens, saved_offset, _deepest) = cache
+            let (_saved_tokens, saved_offset, _deepest) = cache
                 .longest_prefix_match(&turns[1])
                 .expect("hit after extend");
             assert_eq!(
-                saved_offset, deepest,
+                saved_offset, deepest_boundary,
                 "lookup must now hit at the just-saved deepest boundary"
             );
-            let expected = tok.encode(&turns[1][..deepest]).unwrap();
-            assert_eq!(
-                &*saved_tokens,
-                expected.token_ids(),
-                "persisted entry tokens must equal the uncached encode of the cached prefix"
-            );
         }
+    }
+
+    /// A client that rewrites the previous request's last message (agentic replays that
+    /// re-cut the last block, edited turns): the next request diverges inside that message,
+    /// so the previous request's deepest boundary never matches. The boundary in front of
+    /// the rewritten message was cached by the previous request and must be hit.
+    #[test]
+    fn rewritten_last_message_hits_the_boundary_before_it() {
+        let tok = load_tokenizer();
+        let cache = test_cache(8 * 1024 * 1024);
+        let history = "<s>system\nYou are a helpful assistant.</s><s>user\nQuestion zero.</s><s>assistant\nAnswer zero.</s>";
+        let turn_a = format!("{history}<s>user\nA long tool result, first version of the text</s><s>assistant\n");
+        let turn_b = format!(
+            "{history}<s>user\nA long tool result, second version</s><s>assistant\nStand-in.</s><s>user\nNew input</s><s>assistant\n"
+        );
+        for (i, input) in [&turn_a, &turn_a, &turn_b, &turn_b].into_iter().enumerate() {
+            let got = match cache.lookup_prefix(input) {
+                PrefixLookup::Hit(m) => {
+                    if i == 2 {
+                        let expected = history.len() + "<s>".len();
+                        assert_eq!(m.prefix_len, expected, "must hit before the rewritten message");
+                    }
+                    cache.extend_after_match_with_hash(input, m, tok.as_ref()).unwrap()
+                }
+                PrefixLookup::Miss(h) => {
+                    assert_eq!(i, 0, "only the first request may miss");
+                    cache
+                        .populate_and_encode_with_hashes(input, h.into_iter(), tok.as_ref())
+                        .unwrap()
+                }
+            };
+            assert_eq!(got, tok.encode(input).unwrap().token_ids());
+        }
+    }
+
+    #[test]
+    fn deep_chain_drops_without_recursion() {
+        let mut node: Option<Arc<PrefixNode>> = None;
+        for i in 0..1_000_000u32 {
+            node = Some(Arc::new(PrefixNode::new(node.take(), [0; 32], &[i])));
+        }
+        let node = node.unwrap();
+        assert_eq!(node.len(), 1_000_000);
+        assert_eq!(node.tokens()[999_999], 999_999);
+        drop(node);
+    }
+
+    #[test]
+    fn lru_policy_admits_new_entries_when_full() {
+        let tok = load_tokenizer();
+        let storage = SharedTokenizerCache::with_policy(2 * 1024, TokenizerCachePolicy::Lru);
+        let cache = L1Cache::new_with_cache(
+            storage,
+            SPECIALS.iter().map(|s| (*s).to_string()).collect(),
+            b"ns",
+        );
+        for i in 0..200 {
+            let input = format!("<s>system\nPersona {i}.</s><s>user\nTurn {i} content here.</s><s>x");
+            cache.insert_at_boundaries(&input, tok.as_ref()).unwrap();
+            let (_t, offset, _d) = cache.longest_prefix_match(&input).expect("just inserted");
+            assert_eq!(offset, input.len() - 1);
+        }
+        assert!(cache.stats().memory_bytes <= 2 * 1024);
     }
 
     #[test]
@@ -1098,12 +1295,12 @@ mod tests {
     }
 
     #[test]
-    fn hash_reuse_does_not_insert_when_either_suffix_encode_fails() {
+    fn extend_failure_keeps_only_completed_nodes() {
         let tok = load_tokenizer();
-        let cache = test_cache(8 * 1024 * 1024);
-        cache.insert_at_boundaries("<s>seed", tok.as_ref()).unwrap();
         let input = "<s>世界</s><s>tail";
         for fail_at in [0, 1] {
+            let cache = test_cache(8 * 1024 * 1024);
+            cache.insert_at_boundaries("<s>seed", tok.as_ref()).unwrap();
             let PrefixLookup::Hit(matched) = cache.lookup_prefix(input) else {
                 panic!("expected hit");
             };
@@ -1119,7 +1316,8 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), "suffix failed");
-            assert_eq!(cache.len(), entries);
+            // Nodes completed before the failing encode stay cached (each is exact).
+            assert_eq!(cache.len(), entries + fail_at);
         }
     }
 
@@ -1225,8 +1423,8 @@ mod tests {
                         .get(&hash)
                         .expect("every prefix is cached");
                     let expected = tok.encode(&input[..boundary]).unwrap();
-                    assert_eq!(&*saved.tokens, expected.token_ids());
-                    expected_bytes += size_of_val(expected.token_ids());
+                    assert_eq!(&*saved.tokens(), expected.token_ids());
+                    expected_bytes = size_of_val(expected.token_ids());
                 }
                 let stats = cache.stats();
                 assert_eq!(stats.entries, boundaries.len());
@@ -1292,7 +1490,7 @@ mod tests {
                     let hash = cache.hash_prefix(&input.as_bytes()[..boundary]);
                     let saved = cache.cache.cache.get(&hash);
                     if index < fail_at {
-                        assert_eq!(&*saved.unwrap().tokens, vec![1; index + 1]);
+                        assert_eq!(&*saved.unwrap().tokens(), vec![1; index + 1]);
                     } else {
                         assert!(saved.is_none());
                     }

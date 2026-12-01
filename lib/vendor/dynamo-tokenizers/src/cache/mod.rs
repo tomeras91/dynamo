@@ -72,11 +72,15 @@
 
 mod l1;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use l1::PrefixLookup;
 pub use l1::{
     CacheEventFn, L1Cache, L1CacheStats, SharedTokenizerCache, SharedTokenizerCacheStats,
+    TokenizerCachePolicy,
 };
 
 use crate::{
@@ -114,6 +118,26 @@ pub struct CachedTokenizer {
     extend_on_hit: bool,
     /// Called once after every successful encode while L1 is active.
     token_observer: Option<CacheTokenUsageFn>,
+    /// Re-encode every Nth cached `encode` with the inner tokenizer and compare (0 = off).
+    verify_every: u64,
+    verify: VerifyCounters,
+}
+
+/// Counters of the optional cache self-check ([`CachedTokenizer::with_verify_every`]).
+#[derive(Default)]
+struct VerifyCounters {
+    encodes: AtomicU64,
+    checked: AtomicU64,
+    mismatched: AtomicU64,
+}
+
+/// Totals of the optional cache self-check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheVerifyStats {
+    /// Cached encodes re-encoded with the inner tokenizer.
+    pub checked: u64,
+    /// Of those, encodes whose cached ids differed (the uncached ids were returned).
+    pub mismatched: u64,
 }
 
 impl CachedTokenizer {
@@ -201,16 +225,36 @@ impl CachedTokenizer {
             l1_enabled,
             extend_on_hit: false,
             token_observer: None,
+            verify_every: 0,
+            verify: VerifyCounters::default(),
         })
     }
 
     /// Enable partial-hit extension. When on, a partial cache hit also caches the
-    /// freshly-tokenized suffix at its deepest special-token boundary, so each turn of
-    /// a growing multi-turn conversation hits deeper than the last and per-turn
+    /// freshly-tokenized suffix at every special-token boundary deeper than the match (as
+    /// delta nodes, so the cost is the suffix's own tokens), so each turn of a growing
+    /// multi-turn conversation hits at the deepest boundary it shares with the previous
+    /// turn, even when the client rewrote that turn's last message, and per-turn
     /// tokenization cost stops growing with conversation length. Default off.
     pub fn with_extend(mut self, enabled: bool) -> Self {
         self.extend_on_hit = enabled;
         self
+    }
+
+    /// Self-check: re-encode every `n`th `encode` (0 = never) with the inner tokenizer and
+    /// compare the ids. On a mismatch the uncached ids are returned and an error is logged,
+    /// so a checked request is always exact. Costs one extra full encode per checked request.
+    pub fn with_verify_every(mut self, n: u64) -> Self {
+        self.verify_every = n;
+        self
+    }
+
+    /// Totals of the self-check (see [`Self::with_verify_every`]).
+    pub fn verify_stats(&self) -> CacheVerifyStats {
+        CacheVerifyStats {
+            checked: self.verify.checked.load(Ordering::Relaxed),
+            mismatched: self.verify.mismatched.load(Ordering::Relaxed),
+        }
     }
 
     /// Install hit/miss callbacks so each L1 lookup pushes an event into the
@@ -245,6 +289,47 @@ impl CachedTokenizer {
         }
     }
 
+    /// The self-check: on every `verify_every`th encode, compare with an uncached encode and
+    /// return the uncached ids on a mismatch.
+    fn verified(&self, input: &str, ids: Vec<TokenIdType>) -> Result<Vec<TokenIdType>> {
+        if self.verify_every == 0
+            || self.verify.encodes.fetch_add(1, Ordering::Relaxed) % self.verify_every != 0
+        {
+            return Ok(ids);
+        }
+        let reference = self.inner.encode(input)?;
+        let checked = self.verify.checked.fetch_add(1, Ordering::Relaxed) + 1;
+        if reference.token_ids() != ids.as_slice() {
+            let mismatched = self.verify.mismatched.fetch_add(1, Ordering::Relaxed) + 1;
+            let first_diff = reference
+                .token_ids()
+                .iter()
+                .zip(ids.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(reference.token_ids().len().min(ids.len()));
+            tracing::error!(
+                target: "tokenizer",
+                checked,
+                mismatched,
+                cached_len = ids.len(),
+                uncached_len = reference.token_ids().len(),
+                first_diff,
+                input_bytes = input.len(),
+                "tokenizer prefix cache self-check MISMATCH; returning the uncached ids"
+            );
+            return Ok(reference.token_ids().to_vec());
+        }
+        if checked.is_power_of_two() || checked % 1000 == 0 {
+            tracing::info!(
+                target: "tokenizer",
+                checked,
+                mismatched = self.verify.mismatched.load(Ordering::Relaxed),
+                "tokenizer prefix cache self-check"
+            );
+        }
+        Ok(ids)
+    }
+
     /// Wrapper-local hits/misses and namespace-wide entries/token bytes.
     /// Shared storage statistics scan the namespace; private caches use Moka's totals.
     /// Results can change under concurrent writes. Disabled wrappers report zeroes.
@@ -268,37 +353,30 @@ impl Encoder for CachedTokenizer {
             return self.inner.encode(input);
         }
 
-        let matched = match self.l1.lookup_prefix(input) {
-            PrefixLookup::Hit(matched) => matched,
-            PrefixLookup::Miss(prefix_hashes) => {
-                let encoding = Encoding::Sp(self.l1.populate_and_encode_with_hashes(
+        let (ids, cached_tokens) = match self.l1.lookup_prefix(input) {
+            PrefixLookup::Hit(matched) => {
+                let cached_tokens = matched.cached_len();
+                let ids = if self.extend_on_hit {
+                    self.l1
+                        .extend_after_match_with_hash(input, matched, self.inner.as_ref())?
+                } else {
+                    self.l1
+                        .encode_after_match(input, matched, self.inner.as_ref())?
+                };
+                (ids, cached_tokens)
+            }
+            PrefixLookup::Miss(prefix_hashes) => (
+                self.l1.populate_and_encode_with_hashes(
                     input,
                     prefix_hashes.into_iter(),
                     self.inner.as_ref(),
-                )?);
-                self.observe_token_usage(0, encoding.token_ids().len());
-                return Ok(encoding);
-            }
+                )?,
+                0,
+            ),
         };
-
-        let cached_tokens = matched.tokens.len();
-        let encoding = if self.extend_on_hit {
-            Encoding::Sp(self.l1.extend_after_match_with_hash(
-                input,
-                matched,
-                self.inner.as_ref(),
-            )?)
-        } else {
-            let suffix_enc = self.inner.encode(&input[matched.prefix_len..])?;
-            // Reserve once to avoid copying the cached prefix during vector growth.
-            let mut merged: Vec<TokenIdType> =
-                Vec::with_capacity(matched.tokens.len() + suffix_enc.token_ids().len());
-            merged.extend_from_slice(&matched.tokens);
-            merged.extend_from_slice(suffix_enc.token_ids());
-            Encoding::Sp(merged)
-        };
-        self.observe_token_usage(cached_tokens, encoding.token_ids().len());
-        Ok(encoding)
+        let ids = self.verified(input, ids)?;
+        self.observe_token_usage(cached_tokens.min(ids.len()), ids.len());
+        Ok(Encoding::Sp(ids))
     }
 
     fn encode_batch(&self, inputs: &[&str]) -> Result<Vec<Encoding>> {

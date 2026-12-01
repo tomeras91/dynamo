@@ -21,8 +21,8 @@ pub use anyhow::{Error, Result};
 
 pub use basetenkenizer::BasetenTokenizer;
 pub use cache::{
-    CacheTokenUsage, CacheTokenUsageFn, CachedTokenizer, L1CacheStats, SharedTokenizerCache,
-    SharedTokenizerCacheStats,
+    CacheTokenUsage, CacheTokenUsageFn, CacheVerifyStats, CachedTokenizer, L1CacheStats,
+    SharedTokenizerCache, SharedTokenizerCacheStats, TokenizerCachePolicy,
 };
 pub use fastokens::{FastTikTokenTokenizer, FastTokenizer};
 pub use hf::HuggingFaceTokenizer;
