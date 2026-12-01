@@ -270,3 +270,8 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+# Campaign patch (tasida/doom-l2-fe): build dynamo-tokenizers from lib/vendor/dynamo-tokenizers (crates.io 4.3.0 plus
+# the prefix-cache changes on this branch). Remove this section and the vendor dir to go back to the registry crate.
+[patch.crates-io]
+dynamo-tokenizers = { path = "lib/vendor/dynamo-tokenizers" }

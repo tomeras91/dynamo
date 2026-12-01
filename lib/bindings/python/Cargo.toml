@@ -171,3 +171,7 @@ opt-level = 1
 inherits = "release"
 debug = true
 strip = false
+
+# Campaign patch (tasida/doom-l2-fe): see the root Cargo.toml.
+[patch.crates-io]
+dynamo-tokenizers = { path = "../../vendor/dynamo-tokenizers" }
